@@ -10,20 +10,15 @@
 
 #include "datetime_base.h"
 
-namespace esphome {
-namespace datetime {
+namespace esphome::datetime {
 
 #define LOG_DATETIME_TIME(prefix, type, obj) \
-  if ((obj) != nullptr) { \
-    ESP_LOGCONFIG(TAG, "%s%s '%s'", prefix, LOG_STR_LITERAL(type), (obj)->get_name().c_str()); \
-    if (!(obj)->get_icon().empty()) { \
-      ESP_LOGCONFIG(TAG, "%s  Icon: '%s'", prefix, (obj)->get_icon().c_str()); \
-    } \
+  if (log_entity_header(TAG, prefix, LOG_STR_LITERAL(type), (obj))) { \
+    LOG_ENTITY_ICON(TAG, prefix, *(obj)); \
   }
 
 class TimeCall;
 class TimeEntity;
-class OnTimeTrigger;
 
 struct TimeEntityRestoreState {
   uint8_t hour;
@@ -59,7 +54,7 @@ class TimeEntity : public DateTimeBase {
  protected:
   friend class TimeCall;
   friend struct TimeEntityRestoreState;
-  friend class OnTimeTrigger;
+  friend class OnTimeBase;
 
   virtual void control(const TimeCall &call) = 0;
 };
@@ -70,7 +65,9 @@ class TimeCall {
   void perform();
   TimeCall &set_time(uint8_t hour, uint8_t minute, uint8_t second);
   TimeCall &set_time(ESPTime time);
-  TimeCall &set_time(const std::string &time);
+  TimeCall &set_time(const char *time, size_t len);
+  TimeCall &set_time(const char *time) { return this->set_time(time, strlen(time)); }
+  TimeCall &set_time(const std::string &time) { return this->set_time(time.c_str(), time.size()); }
 
   TimeCall &set_hour(uint8_t hour) {
     this->hour_ = hour;
@@ -90,7 +87,7 @@ class TimeCall {
   optional<uint8_t> get_second() const { return this->second_; }
 
  protected:
-  void validate_();
+  bool validate_();
 
   TimeEntity *parent_;
 
@@ -99,22 +96,13 @@ class TimeCall {
   optional<uint8_t> second_;
 };
 
-template<typename... Ts> class TimeSetAction : public Action<Ts...>, public Parented<TimeEntity> {
+inline TimeCall TimeEntity::make_call() { return TimeCall(this); }
+
+#ifdef USE_TIME
+/// Runs fire() when the clock reaches the entity's time, for on_time.
+class OnTimeBase : public FiringComponent<>, public Parented<TimeEntity> {
  public:
-  TEMPLATABLE_VALUE(ESPTime, time)
-
-  void play(Ts... x) override {
-    auto call = this->parent_->make_call();
-
-    if (this->time_.has_value()) {
-      call.set_time(this->time_.value(x...));
-    }
-    call.perform();
-  }
-};
-
-class OnTimeTrigger : public Trigger<>, public Component, public Parented<TimeEntity> {
- public:
+  explicit OnTimeBase(TimeEntity *parent) : Parented(parent) {}
   void loop() override;
 
  protected:
@@ -122,8 +110,8 @@ class OnTimeTrigger : public Trigger<>, public Component, public Parented<TimeEn
 
   optional<ESPTime> last_check_;
 };
+#endif
 
-}  // namespace datetime
-}  // namespace esphome
+}  // namespace esphome::datetime
 
 #endif  // USE_DATETIME_TIME

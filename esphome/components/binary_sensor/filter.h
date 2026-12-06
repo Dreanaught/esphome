@@ -1,126 +1,115 @@
 #pragma once
 
+#include "esphome/core/defines.h"
+
+#include <type_traits>
+#ifdef USE_BINARY_SENSOR_FILTER
+
 #include "esphome/core/automation.h"
+#include "esphome/core/chain.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 
-#include <vector>
-
-namespace esphome {
-
-namespace binary_sensor {
+namespace esphome::binary_sensor {
 
 class BinarySensor;
 
-class Filter {
+class Filter : public ChainNode<Filter, BinarySensor> {
  public:
-  virtual optional<bool> new_value(bool value, bool is_initial) = 0;
+  virtual optional<bool> new_value(bool value) = 0;
 
-  void input(bool value, bool is_initial);
+  virtual void input(bool value);
 
-  void output(bool value, bool is_initial);
+  void output(bool value);
 
  protected:
   friend BinarySensor;
 
-  Filter *next_{nullptr};
-  BinarySensor *parent_{nullptr};
+  /// Forget the last value and drop any pending scheduled output; called when the sensor's state is invalidated.
+  virtual void reset();
+
   Deduplicator<bool> dedup_;
 };
 
-class DelayedOnOffFilter : public Filter, public Component {
+class TimeoutFilter : public Filter {
  public:
-  optional<bool> new_value(bool value, bool is_initial) override;
-
-  float get_setup_priority() const override;
-
-  template<typename T> void set_on_delay(T delay) { this->on_delay_ = delay; }
-  template<typename T> void set_off_delay(T delay) { this->off_delay_ = delay; }
+  optional<bool> new_value(bool value) override { return value; }
+  void input(bool value) override;
+  template<typename T> void set_timeout_value(T timeout) { this->timeout_delay_ = timeout; }
 
  protected:
-  TemplatableValue<uint32_t> on_delay_{};
-  TemplatableValue<uint32_t> off_delay_{};
-};
-
-class DelayedOnFilter : public Filter, public Component {
- public:
-  optional<bool> new_value(bool value, bool is_initial) override;
-
-  float get_setup_priority() const override;
-
-  template<typename T> void set_delay(T delay) { this->delay_ = delay; }
-
- protected:
-  TemplatableValue<uint32_t> delay_{};
-};
-
-class DelayedOffFilter : public Filter, public Component {
- public:
-  optional<bool> new_value(bool value, bool is_initial) override;
-
-  float get_setup_priority() const override;
-
-  template<typename T> void set_delay(T delay) { this->delay_ = delay; }
-
- protected:
-  TemplatableValue<uint32_t> delay_{};
+  TemplatableFn<uint32_t> timeout_delay_{};
 };
 
 class InvertFilter : public Filter {
  public:
-  optional<bool> new_value(bool value, bool is_initial) override;
+  optional<bool> new_value(bool value) override;
 };
 
 struct AutorepeatFilterTiming {
-  AutorepeatFilterTiming(uint32_t delay, uint32_t off, uint32_t on) {
-    this->delay = delay;
-    this->time_off = off;
-    this->time_on = on;
-  }
   uint32_t delay;
   uint32_t time_off;
   uint32_t time_on;
 };
+// Read straight from flash on ESP8266, so every field must stay a word.
+static_assert(std::is_same_v<decltype(AutorepeatFilterTiming::delay), uint32_t>,
+              "AutorepeatFilterTiming fields must stay uint32_t");
+static_assert(std::is_same_v<decltype(AutorepeatFilterTiming::time_off), uint32_t>,
+              "AutorepeatFilterTiming fields must stay uint32_t");
+static_assert(std::is_same_v<decltype(AutorepeatFilterTiming::time_on), uint32_t>,
+              "AutorepeatFilterTiming fields must stay uint32_t");
+static_assert(sizeof(AutorepeatFilterTiming) == 3 * sizeof(uint32_t),
+              "AutorepeatFilterTiming is read from flash with word loads");
 
-class AutorepeatFilter : public Filter, public Component {
+/// Timings live in a PROGMEM table emitted by codegen, ended by an entry whose delay is
+/// SCHEDULER_DONT_RUN (a step that could never advance anyway). Aligned loads are ESP8266 safe.
+/// The two scheduled timers are keyed off `this` and `&active_timing_`; since the address
+/// of `active_timing_` is taken as a scheduler key, the class must not be copied or moved.
+class AutorepeatFilter : public Filter {
  public:
-  explicit AutorepeatFilter(std::vector<AutorepeatFilterTiming> timings);
+  explicit AutorepeatFilter(const AutorepeatFilterTiming *timings) : timings_(timings) {}
+  AutorepeatFilter(const AutorepeatFilter &) = delete;
+  AutorepeatFilter &operator=(const AutorepeatFilter &) = delete;
 
-  optional<bool> new_value(bool value, bool is_initial) override;
-
-  float get_setup_priority() const override;
+  optional<bool> new_value(bool value) override;
 
  protected:
+  void reset() override;
   void next_timing_();
   void next_value_(bool val);
 
-  std::vector<AutorepeatFilterTiming> timings_;
-  uint8_t active_timing_{0};
+  uint8_t active_timing_{0};  // before timings_ so it fills the padding after the Filter base
+  const AutorepeatFilterTiming *timings_;
 };
 
-class LambdaFilter : public Filter {
+/// Codegen use only: output `value` from `filter` after `delay` ms, replacing its pending output, and return empty
+/// to stop the chain for now.
+optional<bool> delay_output(Filter *filter, uint32_t delay, bool value);
+/// Codegen use only: drop the pending output of `filter` and pass `value` on at once.
+optional<bool> cancel_and_pass(Filter *filter, bool value);
+
+/// Codegen use only: the filter's work and constants are one generated function, so the object is only the base.
+/// The function gets the filter, so it can schedule output on it.
+template<auto Fn> class ApplyFilter final : public Filter {
  public:
-  explicit LambdaFilter(std::function<optional<bool>(bool)> f);
-
-  optional<bool> new_value(bool value, bool is_initial) override;
-
- protected:
-  std::function<optional<bool>(bool)> f_;
+  optional<bool> new_value(bool value) override { return Fn(this, value); }
 };
 
-class SettleFilter : public Filter, public Component {
+class SettleFilter : public Filter {
  public:
-  optional<bool> new_value(bool value, bool is_initial) override;
-
-  float get_setup_priority() const override;
+  // User provided, not "= default": `new(p) SettleFilter()` would zero-fill .bss that is already zero.
+  SettleFilter() {}
+  optional<bool> new_value(bool value) override;
 
   template<typename T> void set_delay(T delay) { this->delay_ = delay; }
 
  protected:
-  TemplatableValue<uint32_t> delay_{};
-  bool steady_{true};
+  void reset() override;
+
+  bool steady_{true};  // Before delay_ so it fills the Filter base's tail padding
+  TemplatableFn<uint32_t> delay_{};
 };
 
-}  // namespace binary_sensor
+}  // namespace esphome::binary_sensor
 
-}  // namespace esphome
+#endif  // USE_BINARY_SENSOR_FILTER

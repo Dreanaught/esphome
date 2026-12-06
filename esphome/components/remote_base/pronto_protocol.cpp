@@ -33,20 +33,26 @@
  */
 
 #include "pronto_protocol.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
-namespace esphome {
-namespace remote_base {
+#include <algorithm>
 
-static const char *const TAG = "remote.pronto";
+namespace esphome::remote_base {
+
+ESPHOME_LOG_TAG(TAG, "remote.pronto");
 
 bool ProntoData::operator==(const ProntoData &rhs) const {
   std::vector<uint16_t> data1 = encode_pronto(data);
   std::vector<uint16_t> data2 = encode_pronto(rhs.data);
 
+  if (data1.size() != data2.size() || data1.empty()) {
+    return false;
+  }
+
   uint32_t total_diff = 0;
   // Don't need to check the last one, it's the large gap at the end.
-  for (std::vector<uint16_t>::size_type i = 0; i < data1.size() - 1; ++i) {
+  for (size_t i = 0; i < data1.size() - 1; ++i) {
     int diff = data2[i] - data1[i];
     diff *= diff;
     if (rhs.delta == -1 && diff > 9)
@@ -59,18 +65,18 @@ bool ProntoData::operator==(const ProntoData &rhs) const {
 }
 
 // DO NOT EXPORT from this file
-static const uint16_t MICROSECONDS_T_MAX = 0xFFFFU;
-static const uint16_t LEARNED_TOKEN = 0x0000U;
-static const uint16_t LEARNED_NON_MODULATED_TOKEN = 0x0100U;
-static const uint16_t BITS_IN_HEXADECIMAL = 4U;
-static const uint16_t DIGITS_IN_PRONTO_NUMBER = 4U;
-static const uint16_t NUMBERS_IN_PREAMBLE = 4U;
-static const uint16_t HEX_MASK = 0xFU;
-static const uint32_t REFERENCE_FREQUENCY = 4145146UL;
-static const uint16_t FALLBACK_FREQUENCY = 64767U;  // To use with frequency = 0;
-static const uint32_t MICROSECONDS_IN_SECONDS = 1000000UL;
-static const uint16_t PRONTO_DEFAULT_GAP = 45000;
-static const uint16_t MARK_EXCESS_MICROS = 20;
+static constexpr uint16_t MICROSECONDS_T_MAX = 0xFFFFU;
+static constexpr uint16_t LEARNED_TOKEN = 0x0000U;
+static constexpr uint16_t LEARNED_NON_MODULATED_TOKEN = 0x0100U;
+static constexpr uint16_t BITS_IN_HEXADECIMAL = 4U;
+static constexpr uint16_t DIGITS_IN_PRONTO_NUMBER = 4U;
+static constexpr uint16_t NUMBERS_IN_PREAMBLE = 4U;
+static constexpr uint16_t HEX_MASK = 0xFU;
+static constexpr uint32_t REFERENCE_FREQUENCY = 4145146UL;
+static constexpr uint32_t MICROSECONDS_IN_SECONDS = 1000000UL;
+static constexpr uint16_t PRONTO_DEFAULT_GAP = 45000;
+static constexpr uint16_t MARK_EXCESS_MICROS = 20;
+static constexpr size_t PRONTO_LOG_CHUNK_SIZE = 230;
 
 static uint16_t to_frequency_k_hz(uint16_t code) {
   if (code == 0)
@@ -103,8 +109,7 @@ void ProntoProtocol::send_pronto_(RemoteTransmitData *dst, const std::vector<uin
 
   uint16_t intros = 2 * data[2];
   uint16_t repeats = 2 * data[3];
-  ESP_LOGD(TAG, "Send Pronto: intros=%d", intros);
-  ESP_LOGD(TAG, "Send Pronto: repeats=%d", repeats);
+  ESP_LOGD(TAG, "Send Pronto: intros=%d, repeats=%d", intros, repeats);
   if (NUMBERS_IN_PREAMBLE + intros + repeats != data.size()) {  // inconsistent sizes
     ESP_LOGE(TAG, "Inconsistent data, not sending");
     return;
@@ -153,94 +158,67 @@ void ProntoProtocol::send_pronto_(RemoteTransmitData *dst, const std::string &st
 
 void ProntoProtocol::encode(RemoteTransmitData *dst, const ProntoData &data) { send_pronto_(dst, data.data); }
 
-uint16_t ProntoProtocol::effective_frequency_(uint16_t frequency) {
-  return frequency > 0 ? frequency : FALLBACK_FREQUENCY;
-}
+// decode() reports every frame as learned at 38 kHz
+static constexpr uint32_t DECODE_FREQUENCY = 38000U;
+static constexpr uint16_t DECODE_TIMEBASE = MICROSECONDS_IN_SECONDS / DECODE_FREQUENCY;
+static_assert(ProntoProtocol::TEXT_NUMBER_LENGTH == DIGITS_IN_PRONTO_NUMBER + 1);
+// Each log line holds whole numbers
+static_assert(PRONTO_LOG_CHUNK_SIZE % ProntoProtocol::TEXT_NUMBER_LENGTH == 0);
+static constexpr size_t PRONTO_LOG_CHUNK_NUMBERS = PRONTO_LOG_CHUNK_SIZE / ProntoProtocol::TEXT_NUMBER_LENGTH;
 
-uint16_t ProntoProtocol::to_timebase_(uint16_t frequency) {
-  return MICROSECONDS_IN_SECONDS / effective_frequency_(frequency);
-}
-
-uint16_t ProntoProtocol::to_frequency_code_(uint16_t frequency) {
-  return REFERENCE_FREQUENCY / effective_frequency_(frequency);
-}
-
-std::string ProntoProtocol::dump_digit_(uint8_t x) {
-  return std::string(1, (char) (x <= 9 ? ('0' + x) : ('A' + (x - 10))));
-}
-
-std::string ProntoProtocol::dump_number_(uint16_t number, bool end /* = false */) {
-  std::string num;
-
-  for (uint8_t i = 0; i < DIGITS_IN_PRONTO_NUMBER; ++i) {
-    uint8_t shifts = BITS_IN_HEXADECIMAL * (DIGITS_IN_PRONTO_NUMBER - 1 - i);
-    num += dump_digit_((number >> shifts) & HEX_MASK);
+// The index-th number of the text: the preamble, then each timing in timebase units
+static uint16_t text_number(RawTimingsView data, size_t index) {
+  switch (index) {
+    case 0:
+      return LEARNED_TOKEN;
+    case 1:
+      return REFERENCE_FREQUENCY / DECODE_FREQUENCY;
+    case 2:
+      return (data.size() + 1) / 2;
+    case 3:
+      return 0;
+    default:
+      break;
   }
-
-  if (!end)
-    num += ' ';
-
-  return num;
+  const int32_t t_length = data[index - NUMBERS_IN_PREAMBLE];
+  const uint32_t t_duration = t_length > 0 ? t_length - MARK_EXCESS_MICROS : -t_length + MARK_EXCESS_MICROS;
+  return (t_duration + DECODE_TIMEBASE / 2) / DECODE_TIMEBASE;
 }
 
-std::string ProntoProtocol::dump_duration_(uint32_t duration, uint16_t timebase, bool end /* = false */) {
-  return dump_number_((duration + timebase / 2) / timebase, end);
-}
+size_t ProntoProtocol::number_count(RawTimingsView data) { return NUMBERS_IN_PREAMBLE + data.size(); }
 
-std::string ProntoProtocol::compensate_and_dump_sequence_(const RawTimings &data, uint16_t timebase) {
-  std::string out;
-
-  for (int32_t t_length : data) {
-    uint32_t t_duration;
-    if (t_length > 0) {
-      // Mark
-      t_duration = t_length - MARK_EXCESS_MICROS;
-    } else {
-      t_duration = -t_length + MARK_EXCESS_MICROS;
+void ProntoProtocol::write_numbers(RawTimingsView data, size_t first, size_t count, char *out) {
+  for (size_t index = first; index < first + count; index++) {
+    const uint16_t number = text_number(data, index);
+    for (uint8_t digit = 0; digit < DIGITS_IN_PRONTO_NUMBER; digit++) {
+      const uint8_t shift = BITS_IN_HEXADECIMAL * (DIGITS_IN_PRONTO_NUMBER - 1 - digit);
+      *out++ = format_hex_pretty_char((number >> shift) & HEX_MASK);
     }
-    out += dump_duration_(t_duration, timebase);
+    *out++ = ' ';
   }
-
-  // append minimum gap
-  out += dump_duration_(PRONTO_DEFAULT_GAP, timebase, true);
-
-  return out;
 }
 
 optional<ProntoData> ProntoProtocol::decode(RemoteReceiveData src) {
+  const auto data = src.get_raw_data();
+  const size_t count = number_count(data);
   ProntoData out;
-
-  uint16_t frequency = 38000U;
-  auto &data = src.get_raw_data();
-  std::string prontodata;
-
-  prontodata += dump_number_(frequency > 0 ? LEARNED_TOKEN : LEARNED_NON_MODULATED_TOKEN);
-  prontodata += dump_number_(to_frequency_code_(frequency));
-  prontodata += dump_number_((data.size() + 1) / 2);
-  prontodata += dump_number_(0);
-  uint16_t timebase = to_timebase_(frequency);
-  prontodata += compensate_and_dump_sequence_(data, timebase);
-
-  out.data = prontodata;
+  out.data.resize(count * TEXT_NUMBER_LENGTH);
+  write_numbers(data, 0, count, out.data.data());
   out.delta = -1;
-
   return out;
 }
 
-void ProntoProtocol::dump(const ProntoData &data) {
-  std::string rest;
-
-  rest = data.data;
+bool ProntoDumper::dump(RemoteReceiveData src) {
+  const auto data = src.get_raw_data();
   ESP_LOGI(TAG, "Received Pronto: data=");
-  while (true) {
-    ESP_LOGI(TAG, "%s", rest.substr(0, 230).c_str());
-    if (rest.size() > 230) {
-      rest = rest.substr(230);
-    } else {
-      break;
-    }
+  char chunk[PRONTO_LOG_CHUNK_SIZE];
+  const size_t total = ProntoProtocol::number_count(data);
+  for (size_t first = 0; first < total; first += PRONTO_LOG_CHUNK_NUMBERS) {
+    const size_t count = std::min(total - first, PRONTO_LOG_CHUNK_NUMBERS);
+    ProntoProtocol::write_numbers(data, first, count, chunk);
+    ESP_LOGI(TAG, "%.*s", (int) (count * ProntoProtocol::TEXT_NUMBER_LENGTH), chunk);
   }
+  return true;
 }
 
-}  // namespace remote_base
-}  // namespace esphome
+}  // namespace esphome::remote_base

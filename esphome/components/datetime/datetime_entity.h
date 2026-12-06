@@ -10,15 +10,11 @@
 
 #include "datetime_base.h"
 
-namespace esphome {
-namespace datetime {
+namespace esphome::datetime {
 
 #define LOG_DATETIME_DATETIME(prefix, type, obj) \
-  if ((obj) != nullptr) { \
-    ESP_LOGCONFIG(TAG, "%s%s '%s'", prefix, LOG_STR_LITERAL(type), (obj)->get_name().c_str()); \
-    if (!(obj)->get_icon().empty()) { \
-      ESP_LOGCONFIG(TAG, "%s  Icon: '%s'", prefix, (obj)->get_icon().c_str()); \
-    } \
+  if (log_entity_header(TAG, prefix, LOG_STR_LITERAL(type), (obj))) { \
+    LOG_ENTITY_ICON(TAG, prefix, *(obj)); \
   }
 
 class DateTimeCall;
@@ -61,7 +57,7 @@ class DateTimeEntity : public DateTimeBase {
  protected:
   friend class DateTimeCall;
   friend struct DateTimeEntityRestoreState;
-  friend class OnDateTimeTrigger;
+  friend class OnDateTimeBase;
 
   virtual void control(const DateTimeCall &call) = 0;
 };
@@ -72,7 +68,11 @@ class DateTimeCall {
   void perform();
   DateTimeCall &set_datetime(uint16_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t minute, uint8_t second);
   DateTimeCall &set_datetime(ESPTime datetime);
-  DateTimeCall &set_datetime(const std::string &datetime);
+  DateTimeCall &set_datetime(const char *datetime, size_t len);
+  DateTimeCall &set_datetime(const char *datetime) { return this->set_datetime(datetime, strlen(datetime)); }
+  DateTimeCall &set_datetime(const std::string &datetime) {
+    return this->set_datetime(datetime.c_str(), datetime.size());
+  }
   DateTimeCall &set_datetime(time_t epoch_seconds);
 
   DateTimeCall &set_year(uint16_t year) {
@@ -108,7 +108,7 @@ class DateTimeCall {
   optional<uint8_t> get_second() const { return this->second_; }
 
  protected:
-  void validate_();
+  bool validate_();
 
   DateTimeEntity *parent_;
 
@@ -120,22 +120,13 @@ class DateTimeCall {
   optional<uint8_t> second_;
 };
 
-template<typename... Ts> class DateTimeSetAction : public Action<Ts...>, public Parented<DateTimeEntity> {
+inline DateTimeCall DateTimeEntity::make_call() { return DateTimeCall(this); }
+
+#ifdef USE_TIME
+/// Runs fire() when the clock reaches the entity's date and time, for on_time.
+class OnDateTimeBase : public FiringComponent<>, public Parented<DateTimeEntity> {
  public:
-  TEMPLATABLE_VALUE(ESPTime, datetime)
-
-  void play(Ts... x) override {
-    auto call = this->parent_->make_call();
-
-    if (this->datetime_.has_value()) {
-      call.set_datetime(this->datetime_.value(x...));
-    }
-    call.perform();
-  }
-};
-
-class OnDateTimeTrigger : public Trigger<>, public Component, public Parented<DateTimeEntity> {
- public:
+  explicit OnDateTimeBase(DateTimeEntity *parent) : Parented(parent) {}
   void loop() override;
 
  protected:
@@ -143,8 +134,8 @@ class OnDateTimeTrigger : public Trigger<>, public Component, public Parented<Da
 
   optional<ESPTime> last_check_;
 };
+#endif
 
-}  // namespace datetime
-}  // namespace esphome
+}  // namespace esphome::datetime
 
 #endif  // USE_DATETIME_DATETIME
