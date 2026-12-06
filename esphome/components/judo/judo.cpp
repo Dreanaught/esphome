@@ -111,14 +111,18 @@ void JudoComponent::loop() {
               if (data_ == 0x00) {
                 uint8_t buffer[0x20];
                 this->read_array(buffer, sizeof(buffer));
-                //ESP_LOGVV(TAG, "Received frame: %s", format_hex_pretty_to(buffer, sizeof(buffer)).c_str());
+                char hex_buf[96];
+                format_hex_pretty_to(hex_buf, buffer, sizeof(buffer));
+                ESP_LOGVV(TAG, "Received frame: %s", hex_buf);
                 if (buffer[0] == 0x00 && buffer[1] == 0x03) {
                   // parse current flow
                   if (this->current_flow_ != nullptr) {
                     uint8_t b2[2];
                     b2[0] = buffer[17];
                     b2[1] = buffer[16];
-                    //ESP_LOGVV(TAG, "current flow bytes: %s", format_hex_pretty_to(b2, sizeof(b2)).c_str());
+                    char hex_buf[10];
+                    format_hex_pretty_to(hex_buf, b2, sizeof(b2));
+                    ESP_LOGVV(TAG, "current flow bytes: %s", hex_buf);
                     uint16_t value = (buffer[17] << 8) | buffer[16];
                     this->current_flow_->publish_state(value * 1.0f);
                   }
@@ -126,7 +130,9 @@ void JudoComponent::loop() {
                   if (this->remaining_hardness_ != nullptr) {
                     uint8_t b2[1];
                     b2[0] = buffer[8];
-                    //ESP_LOGVV(TAG, "remaining hardness bytes: %s", format_hex_pretty_to(b2, sizeof(b2)).c_str());
+                    char hex_buf[10];
+                    format_hex_pretty_to(hex_buf, b2, sizeof(b2));
+                    ESP_LOGVV(TAG, "remaining hardness bytes: %s", hex_buf);
                     uint8_t value = buffer[8];
                     this->remaining_hardness_->publish_state(value * 1.0f);
                   }
@@ -134,7 +140,9 @@ void JudoComponent::loop() {
                   if (this->raw_hardness_ != nullptr) {
                     uint8_t b2[1];
                     b2[0] = buffer[26];
-                    //ESP_LOGVV(TAG, "raw hardness bytes: %s", format_hex_pretty_to(b2, sizeof(b2)).c_str());
+                    char hex_buf[10];
+                    format_hex_pretty_to(hex_buf, b2, sizeof(b2));
+                    ESP_LOGVV(TAG, "raw hardness bytes: %s", hex_buf);
                     uint8_t value = buffer[26];
                     this->raw_hardness_->publish_state(value / 2 + 2.0f);
                   }
